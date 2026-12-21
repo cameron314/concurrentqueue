@@ -2808,6 +2808,11 @@ private:
 		template<typename It>
 		size_t dequeue_bulk(It& itemFirst, size_t max)
 		{
+			// With max == 0 nothing gets reserved below, but the block at headIndex would
+			// still be looked up and marked empty, and another consumer may have freed it already
+			if (max == 0) {
+				return 0;
+			}
 			auto tail = this->tailIndex.load(std::memory_order_relaxed);
 			auto overcommit = this->dequeueOvercommit.load(std::memory_order_relaxed);
 			auto desiredCount = static_cast<size_t>(tail - (this->dequeueOptimisticCount.load(std::memory_order_relaxed) - overcommit));
