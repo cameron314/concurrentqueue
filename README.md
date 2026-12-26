@@ -119,6 +119,9 @@ Description of basic methods:
       Enqueues one item, but only if enough memory is already allocated
 - `try_dequeue(T& item)`
       Dequeues one item, returning true if an item was found or false if the queue appeared empty
+- `try_dequeue()` (C++17 and later)
+      Returns an empty `std::optional<T>` if the queue appeared empty. Otherwise it
+      move-constructs the item, so `T` need not be default-constructible or assignable.
 
 Note that it is up to the user to ensure that the queue object is completely constructed before
 being used by any other threads (this includes making the memory effects of construction
