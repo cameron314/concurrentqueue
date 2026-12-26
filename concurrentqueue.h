@@ -79,6 +79,10 @@
 #include <thread>		// partly for __WINPTHREADS_VERSION if on MinGW-w64 w/ POSIX threading
 #include <mutex>        // used for thread exit synchronization
 
+#if (defined(_MSC_VER) && defined(_HAS_CXX17) && _HAS_CXX17) || __cplusplus >= 201703L
+#include <optional>
+#endif
+
 // Platform-specific definitions of a numeric thread ID type and an invalid value
 namespace moodycamel { namespace details {
 	template<typename thread_id_t> struct thread_id_converter {
@@ -1184,6 +1188,22 @@ public:
 		return false;
 	}
 	
+#if defined(__cpp_lib_optional)
+	// Move-constructs the result without requiring a default constructor or assignment.
+	// Returns an empty optional if the queue appeared empty.
+	std::optional<T> try_dequeue()
+	{
+		std::optional<T> result;
+		struct Receiver {
+			std::optional<T>& value;
+			void operator=(T&& item) { value.emplace(std::move(item)); }
+		} receiver{result};
+
+		try_dequeue(receiver);
+		return result;
+	}
+#endif
+
 	// Attempts to dequeue from the queue.
 	// Returns false if all producer streams appeared empty at the time they
 	// were checked (so, the queue is likely but not guaranteed to be empty).

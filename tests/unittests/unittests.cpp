@@ -343,6 +343,9 @@ public:
 		REGISTER_TEST(enqueue_and_dequeue_one_explicit);
 		REGISTER_TEST(enqueue_one_implicit);
 		REGISTER_TEST(enqueue_and_dequeue_one_implicit);
+#if (defined(_MSC_VER) && defined(_HAS_CXX17) && _HAS_CXX17) || __cplusplus >= 201703L
+		REGISTER_TEST(dequeue_optional);
+#endif
 		REGISTER_TEST(enqueue_and_dequeue_a_few);
 		REGISTER_TEST(enqueue_bulk);
 		REGISTER_TEST(block_alloc);
@@ -571,6 +574,30 @@ public:
 		return true;
 	}
 	
+#if (defined(_MSC_VER) && defined(_HAS_CXX17) && _HAS_CXX17) || __cplusplus >= 201703L
+	bool dequeue_optional()
+	{
+		struct Item {
+			explicit Item(int value) : value(value) { }
+			Item(Item&&) = default;
+			int const value;
+		};
+
+		ConcurrentQueue<Item, MallocTrackingTraits> q;
+		ASSERT_OR_FAIL(!q.try_dequeue());
+		ASSERT_OR_FAIL(q.enqueue(Item(123)));
+		auto first = q.try_dequeue();
+		ASSERT_OR_FAIL(first && first->value == 123);
+
+		ProducerToken token(q);
+		ASSERT_OR_FAIL(q.enqueue(token, Item(456)));
+		auto second = q.try_dequeue();
+		ASSERT_OR_FAIL(second && second->value == 456);
+		ASSERT_OR_FAIL(!q.try_dequeue());
+		return true;
+	}
+#endif
+
 	bool enqueue_and_dequeue_a_few()
 	{
 		// Fairly straightforward mass enqueue and dequeue
