@@ -361,6 +361,7 @@ public:
 		REGISTER_TEST(index_wrapping);
 		REGISTER_TEST(subqueue_size_limit);
 		REGISTER_TEST(exceptions);
+		REGISTER_TEST(explicit_enqueue_rollback);
 		REGISTER_TEST(implicit_producer_churn);
 		REGISTER_TEST(test_threaded);
 		REGISTER_TEST(test_threaded_bulk);
@@ -3094,6 +3095,117 @@ public:
 		return true;
 	}
 
+	bool explicit_enqueue_rollback()
+	{
+		// A failed enqueue must leave the blocks and block index as they were
+		typedef TestTraits<4, 4> Traits;
+		
+		{
+			// Bulk enqueue that runs out of blocks part-way. 8 blocks are pre-allocated.
+			for (int blocksUsed = 0; blocksUsed <= 8; ++blocksUsed) {
+				ConcurrentQueue<int, Traits> q(8 * 4);
+				ProducerToken tok(q);
+				int next = 0;
+				for (int i = 0; i != blocksUsed * 4; ++i) {
+					ASSERT_OR_FAIL(q.enqueue(tok, next++));
+				}
+				int items[9 * 4] = { 0 };
+				ASSERT_OR_FAIL(!q.try_enqueue_bulk(tok, items, 9 * 4));
+				for (int i = 0; i != 16 * 4; ++i) {
+					ASSERT_OR_FAIL(q.enqueue(tok, next++));
+				}
+				
+				int item;
+				for (int i = 0; i != next; ++i) {
+					ASSERT_OR_FAIL(q.try_dequeue(item));
+					ASSERT_OR_FAIL(item == i);
+				}
+				ASSERT_OR_FAIL(!q.try_dequeue(item));
+			}
+		}
+		
+		// Throw from the first element of a block (enqueue) or part-way through a bulk enqueue, with
+		// a new block or (if everything was dequeued before) a re-used one
+		for (int variant = 0; variant != 4; ++variant) {
+			bool bulk = (variant & 1) != 0;
+			bool reuse = (variant & 2) != 0;
+			for (int blocksUsed = 0; blocksUsed <= 8; ++blocksUsed) {
+				ThrowingMovable::reset();
+				{
+					ConcurrentQueue<ThrowingMovable, Traits> q(8 * 4);
+					ProducerToken tok(q);
+					ThrowingMovable result(-1);
+					int next = 0, expected = 0;
+					for (int i = 0; i != blocksUsed * 4; ++i) {
+						ASSERT_OR_FAIL(q.enqueue(tok, ThrowingMovable(next++)));
+					}
+					while (reuse && expected != next) {
+						ASSERT_OR_FAIL(q.try_dequeue(result));
+						ASSERT_OR_FAIL(result.id == expected++);
+					}
+					
+					bool threw = false;
+					try {
+						if (bulk) {
+							std::vector<ThrowingMovable> items;
+							items.reserve(6);
+							for (int i = 0; i != 6; ++i) {
+								items.push_back(ThrowingMovable(-1));
+							}
+							items.back().throwOnCctor = true;
+							q.enqueue_bulk(tok, items.begin(), items.size());
+						}
+						else {
+							q.enqueue(tok, ThrowingMovable(-1, true));
+						}
+					}
+					catch (ThrowingMovable*) {
+						threw = true;
+					}
+					ASSERT_OR_FAIL(threw);
+					
+					// The queue must still work, and elements still in it when it's destroyed
+					// (and only those) must be destroyed with it
+					for (int i = 0; i != 16 * 4; ++i) {
+						ASSERT_OR_FAIL(q.enqueue(tok, ThrowingMovable(next++)));
+					}
+					for (int i = 0; i != 10 * 4 + 1; ++i) {
+						ASSERT_OR_FAIL(q.try_dequeue(result));
+						ASSERT_OR_FAIL(result.id == expected++);
+					}
+				}
+				ASSERT_OR_FAIL(ThrowingMovable::ctorCount() == ThrowingMovable::destroyCount());
+			}
+		}
+		
+		{
+			// Blocks must still be re-used after an exception
+			ConcurrentQueue<ThrowingMovable, Traits> q(4);
+			ProducerToken tok(q);
+			ThrowingMovable result(-1);
+			bool threw = false;
+			try {
+				q.enqueue(tok, ThrowingMovable(-1, true));
+			}
+			catch (ThrowingMovable*) {
+				threw = true;
+			}
+			ASSERT_OR_FAIL(threw);
+			
+			ASSERT_OR_FAIL(q.enqueue(tok, ThrowingMovable(0)));
+			ASSERT_OR_FAIL(q.try_dequeue(result));
+			auto usage = tracking_allocator::current_usage();
+			for (int i = 0; i != 1000; ++i) {
+				ASSERT_OR_FAIL(q.enqueue(tok, ThrowingMovable(i)));
+				ASSERT_OR_FAIL(q.try_dequeue(result));
+				ASSERT_OR_FAIL(result.id == i);
+			}
+			ASSERT_OR_FAIL(tracking_allocator::current_usage() == usage);
+		}
+		
+		return true;
+	}
+	
 	bool implicit_producer_churn()
 	{
 		typedef TestTraits<4> Traits;
