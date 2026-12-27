@@ -1825,11 +1825,12 @@ private:
 				if ((this->headIndex.load(std::memory_order_relaxed) & static_cast<index_t>(BLOCK_SIZE - 1)) != 0) {
 					// The head's not on a block boundary, meaning a block somewhere is partially dequeued
 					// (or the head block is the tail block and was fully dequeued, but the head/tail are still not on a boundary)
-					size_t i = (pr_blockIndexFront - pr_blockIndexSlotsUsed) & (pr_blockIndexSize - 1);
-					while (details::circular_less_than<index_t>(pr_blockIndexEntries[i].base + BLOCK_SIZE, this->headIndex.load(std::memory_order_relaxed))) {
-						i = (i + 1) & (pr_blockIndexSize - 1);
-					}
-					assert(details::circular_less_than<index_t>(pr_blockIndexEntries[i].base, this->headIndex.load(std::memory_order_relaxed)));
+					// Count back from the tail block's slot, since the oldest slots may hold leftovers of a failed enqueue
+					index_t headBase = this->headIndex.load(std::memory_order_relaxed) & ~static_cast<index_t>(BLOCK_SIZE - 1);
+					index_t tailBase = (this->tailIndex.load(std::memory_order_relaxed) - 1) & ~static_cast<index_t>(BLOCK_SIZE - 1);
+					size_t offset = static_cast<size_t>(static_cast<index_t>(tailBase - headBase) / static_cast<index_t>(BLOCK_SIZE));
+					size_t i = (pr_blockIndexFront - 1 - offset) & (pr_blockIndexSize - 1);
+					assert(pr_blockIndexEntries[i].base == headBase);
 					halfDequeuedBlock = pr_blockIndexEntries[i].block;
 				}
 				
@@ -1882,7 +1883,6 @@ private:
 			if ((currentTailIndex & static_cast<index_t>(BLOCK_SIZE - 1)) == 0) {
 				// We reached the end of a block, start a new one
 				auto startBlock = this->tailBlock;
-				auto originalBlockIndexSlotsUsed = pr_blockIndexSlotsUsed;
 				if (this->tailBlock != nullptr && this->tailBlock->next->ConcurrentQueue::Block::template is_empty<explicit_context>()) {
 					// We can re-use the block ahead of us, it's empty!					
 					this->tailBlock = this->tailBlock->next;
@@ -1949,15 +1949,14 @@ private:
 					}
 					MOODYCAMEL_CATCH (...) {
 						// Revert change to the current block, but leave the new block available
-						// for next time
-						pr_blockIndexSlotsUsed = originalBlockIndexSlotsUsed;
+						// for next time (it stays in the list, so it has to keep its block index slot)
+						this->tailBlock->ConcurrentQueue::Block::template set_all_empty<explicit_context>();
 						this->tailBlock = startBlock == nullptr ? this->tailBlock : startBlock;
 						MOODYCAMEL_RETHROW;
 					}
 				}
 				else {
 					(void)startBlock;
-					(void)originalBlockIndexSlotsUsed;
 				}
 				
 				// Add block to block index
@@ -2089,7 +2088,7 @@ private:
 			index_t startTailIndex = this->tailIndex.load(std::memory_order_relaxed);
 			auto startBlock = this->tailBlock;
 			auto originalBlockIndexFront = pr_blockIndexFront;
-			auto originalBlockIndexSlotsUsed = pr_blockIndexSlotsUsed;
+			auto filledBlockIndexSlots = pr_blockIndexSlotsUsed;		// Not counting slots taken over by this operation
 			
 			Block* firstAllocatedBlock = nullptr;
 			
@@ -2109,6 +2108,7 @@ private:
 					entry.base = currentTailIndex;
 					entry.block = this->tailBlock;
 					pr_blockIndexFront = (pr_blockIndexFront + 1) & (pr_blockIndexSize - 1);
+					--filledBlockIndexSlots;
 				}
 				
 				// Now allocate as many blocks as necessary from the block pool
@@ -2121,16 +2121,14 @@ private:
 					bool full = !details::circular_less_than<index_t>(head, currentTailIndex + BLOCK_SIZE) || (MAX_SUBQUEUE_SIZE != details::const_numeric_max<size_t>::value && (MAX_SUBQUEUE_SIZE == 0 || MAX_SUBQUEUE_SIZE - BLOCK_SIZE < currentTailIndex - head));
 					if (pr_blockIndexRaw == nullptr || pr_blockIndexSlotsUsed == pr_blockIndexSize || full) {
 						MOODYCAMEL_CONSTEXPR_IF (allocMode == CannotAlloc) {
-							// Failed to allocate, undo changes (but keep injected blocks)
+							// Failed to allocate, undo changes (but keep injected blocks and their block index slots)
 							pr_blockIndexFront = originalBlockIndexFront;
-							pr_blockIndexSlotsUsed = originalBlockIndexSlotsUsed;
 							this->tailBlock = startBlock == nullptr ? firstAllocatedBlock : startBlock;
 							return false;
 						}
-						else if (full || !new_block_index(originalBlockIndexSlotsUsed)) {
-							// Failed to allocate, undo changes (but keep injected blocks)
+						else if (full || !new_block_index(filledBlockIndexSlots)) {
+							// Failed to allocate, undo changes (but keep injected blocks and their block index slots)
 							pr_blockIndexFront = originalBlockIndexFront;
-							pr_blockIndexSlotsUsed = originalBlockIndexSlotsUsed;
 							this->tailBlock = startBlock == nullptr ? firstAllocatedBlock : startBlock;
 							return false;
 						}
@@ -2138,14 +2136,13 @@ private:
 						// pr_blockIndexFront is updated inside new_block_index, so we need to
 						// update our fallback value too (since we keep the new index even if we
 						// later fail)
-						originalBlockIndexFront = originalBlockIndexSlotsUsed;
+						originalBlockIndexFront = filledBlockIndexSlots;
 					}
 					
 					// Insert a new block in the circular linked list
 					auto newBlock = this->parent->ConcurrentQueue::template requisition_block<allocMode>();
 					if (newBlock == nullptr) {
 						pr_blockIndexFront = originalBlockIndexFront;
-						pr_blockIndexSlotsUsed = originalBlockIndexSlotsUsed;
 						this->tailBlock = startBlock == nullptr ? firstAllocatedBlock : startBlock;
 						return false;
 					}
@@ -2230,7 +2227,6 @@ private:
 						auto lastBlockEnqueued = this->tailBlock;
 						
 						pr_blockIndexFront = originalBlockIndexFront;
-						pr_blockIndexSlotsUsed = originalBlockIndexSlotsUsed;
 						this->tailBlock = startBlock == nullptr ? firstAllocatedBlock : startBlock;
 						
 						if (!details::is_trivially_destructible<T>::value) {
@@ -2252,6 +2248,11 @@ private:
 								}
 								block = block->next;
 							}
+						}
+						
+						// None of the blocks we were going to fill hold any elements now
+						for (auto block = firstAllocatedBlock; block != nullptr; block = block == endBlock ? nullptr : block->next) {
+							block->ConcurrentQueue::Block::template set_all_empty<explicit_context>();
 						}
 						MOODYCAMEL_RETHROW;
 					}
