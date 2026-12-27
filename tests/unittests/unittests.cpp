@@ -8,6 +8,7 @@
 #define unlikely MAKE_SURE_UNLIKELY_MACRO_CAN_PEACEFULLY_COEXIST
 
 #include <cstdio>
+#include <stdexcept>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -211,6 +212,38 @@ struct Moveable {
 #endif
 };
 
+// Counts destructor calls on objects that were never constructed
+struct ConstructionTracker {
+	static std::atomic<int>& liveCount() { static std::atomic<int> c; return c; }
+	static std::atomic<int>& badDestroyCount() { static std::atomic<int> c; return c; }
+	static bool& throwOnMove() { static bool t = false; return t; }
+	static void reset() { liveCount() = 0; badDestroyCount() = 0; throwOnMove() = false; }
+	
+	explicit ConstructionTracker(int id) : magic(kLive), id(id) { liveCount().fetch_add(1, std::memory_order_relaxed); }
+	ConstructionTracker(ConstructionTracker&& o) : magic(0), id(o.id)
+	{
+		if (throwOnMove()) {
+			throw std::runtime_error("move");
+		}
+		magic = kLive;
+		liveCount().fetch_add(1, std::memory_order_relaxed);
+	}
+	ConstructionTracker& operator=(ConstructionTracker&& o) { id = o.id; return *this; }
+	~ConstructionTracker()
+	{
+		if (magic != kLive) {
+			badDestroyCount().fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		magic = 0;
+		liveCount().fetch_sub(1, std::memory_order_relaxed);
+	}
+	
+	static const unsigned kLive = 0x5ca1ab1e;
+	unsigned magic;
+	int id;
+};
+
 struct ThrowingMovable {
 	static std::atomic<int>& ctorCount() { static std::atomic<int> c; return c; }
 	static std::atomic<int>& destroyCount() { static std::atomic<int> c; return c; }
@@ -361,6 +394,7 @@ public:
 		REGISTER_TEST(index_wrapping);
 		REGISTER_TEST(subqueue_size_limit);
 		REGISTER_TEST(exceptions);
+		REGISTER_TEST(exceptions_leave_no_unconstructed_elements);
 		REGISTER_TEST(implicit_producer_churn);
 		REGISTER_TEST(test_threaded);
 		REGISTER_TEST(test_threaded_bulk);
@@ -3094,6 +3128,58 @@ public:
 		return true;
 	}
 
+	bool exceptions_leave_no_unconstructed_elements()
+	{
+		typedef TestTraits<4, 2> Traits;
+		
+		// The constructor throws while the producer is starting a new block: the first block it
+		// ever uses, a block taken from the pool after a full one, and a block it re-uses. The
+		// queue must not destroy elements in that block later, and must keep working.
+		for (int prefill = 0; prefill != 13; ++prefill) {
+			for (int dequeued = 0; dequeued <= prefill; ++dequeued) {
+				ConstructionTracker::reset();
+				{
+					ConcurrentQueue<ConstructionTracker, Traits> q;
+					ProducerToken tok(q);
+					int next = 0, expected = 0;
+					for (int i = 0; i != prefill; ++i) {
+						ASSERT_OR_FAIL(q.enqueue(tok, ConstructionTracker(next++)));
+					}
+					ConstructionTracker result(-1);
+					for (int i = 0; i != dequeued; ++i) {
+						ASSERT_OR_FAIL(q.try_dequeue_from_producer(tok, result));
+						ASSERT_OR_FAIL(result.id == expected++);
+					}
+					
+					for (int attempt = 0; attempt != 2; ++attempt) {
+						ConstructionTracker::throwOnMove() = true;
+						bool threw = false;
+						try {
+							q.enqueue(tok, ConstructionTracker(-2));
+						}
+						catch (std::runtime_error&) {
+							threw = true;
+						}
+						ConstructionTracker::throwOnMove() = false;
+						ASSERT_OR_FAIL(threw);
+					}
+					
+					for (int i = 0; i != 9; ++i) {
+						ASSERT_OR_FAIL(q.enqueue(tok, ConstructionTracker(next++)));
+					}
+					for (int i = 0; i != 5; ++i) {
+						ASSERT_OR_FAIL(q.try_dequeue_from_producer(tok, result));
+						ASSERT_OR_FAIL(result.id == expected++);
+					}
+				}
+				ASSERT_OR_FAIL(ConstructionTracker::badDestroyCount() == 0);
+				ASSERT_OR_FAIL(ConstructionTracker::liveCount() == 0);
+			}
+		}
+		
+		return true;
+	}
+	
 	bool implicit_producer_churn()
 	{
 		typedef TestTraits<4> Traits;

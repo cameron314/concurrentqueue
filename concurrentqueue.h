@@ -1883,6 +1883,7 @@ private:
 				// We reached the end of a block, start a new one
 				auto startBlock = this->tailBlock;
 				auto originalBlockIndexSlotsUsed = pr_blockIndexSlotsUsed;
+				Block* requisitionedBlock = nullptr;
 				if (this->tailBlock != nullptr && this->tailBlock->next->ConcurrentQueue::Block::template is_empty<explicit_context>()) {
 					// We can re-use the block ahead of us, it's empty!					
 					this->tailBlock = this->tailBlock->next;
@@ -1938,6 +1939,7 @@ private:
 						this->tailBlock->next = newBlock;
 					}
 					this->tailBlock = newBlock;
+					requisitionedBlock = newBlock;
 					++pr_blockIndexSlotsUsed;
 				}
 
@@ -1948,16 +1950,28 @@ private:
 						new ((*this->tailBlock)[currentTailIndex]) T(std::forward<U>(element));
 					}
 					MOODYCAMEL_CATCH (...) {
-						// Revert change to the current block, but leave the new block available
-						// for next time
+						// Revert change to the current block. Nothing was constructed in the block
+						// we switched to, so put it back the way we found it: a block taken from the
+						// pool goes back to the pool, and a re-used block is marked empty again
+						// (otherwise the destructor would destroy elements that were never constructed)
 						pr_blockIndexSlotsUsed = originalBlockIndexSlotsUsed;
-						this->tailBlock = startBlock == nullptr ? this->tailBlock : startBlock;
+						if (requisitionedBlock != nullptr) {
+							if (startBlock != nullptr) {
+								startBlock->next = requisitionedBlock->next;
+							}
+							this->parent->add_block_to_free_list(requisitionedBlock);
+						}
+						else {
+							this->tailBlock->ConcurrentQueue::Block::template set_all_empty<explicit_context>();
+						}
+						this->tailBlock = startBlock;
 						MOODYCAMEL_RETHROW;
 					}
 				}
 				else {
 					(void)startBlock;
 					(void)originalBlockIndexSlotsUsed;
+					(void)requisitionedBlock;
 				}
 				
 				// Add block to block index
