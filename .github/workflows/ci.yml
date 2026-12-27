@@ -6,7 +6,16 @@ on:
 
 jobs:
   native-linux-unittests:
+    name: Native Linux unit tests (${{ matrix.mode }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: default
+            extra_cxxflags: ''
+          - mode: without thread-local storage
+            extra_cxxflags: -DMOODYCAMEL_NO_THREAD_LOCAL
     steps:
       - uses: actions/checkout@v4
 
@@ -17,10 +26,13 @@ jobs:
 
       - name: Build unit tests
         working-directory: build
+        env:
+          EXTRA_CXXFLAGS: ${{ matrix.extra_cxxflags }}
         run: |
           mkdir -p bin
-          g++ -c -std=c++11 -Wall -pedantic-errors -Wpedantic -Wconversion -DMOODYCAMEL_STATIC -pthread -g -O0 -fno-elide-constructors -fno-exceptions ../c_api/blockingconcurrentqueue.cpp ../c_api/concurrentqueue.cpp
-          g++ -std=c++11 -Wall -pedantic-errors -Wpedantic -Wconversion -DMOODYCAMEL_STATIC -pthread -g -O0 -fno-elide-constructors ../tests/common/simplethread.cpp ../tests/common/systemtime.cpp ../tests/unittests/unittests.cpp blockingconcurrentqueue.o concurrentqueue.o -o bin/unittests -lrt
+          read -r -a extra_flags <<< "$EXTRA_CXXFLAGS"
+          g++ "${extra_flags[@]}" -c -std=c++11 -Wall -pedantic-errors -Wpedantic -Wconversion -DMOODYCAMEL_STATIC -pthread -g -O0 -fno-elide-constructors -fno-exceptions ../c_api/blockingconcurrentqueue.cpp ../c_api/concurrentqueue.cpp
+          g++ "${extra_flags[@]}" -std=c++11 -Wall -pedantic-errors -Wpedantic -Wconversion -DMOODYCAMEL_STATIC -pthread -g -O0 -fno-elide-constructors ../tests/common/simplethread.cpp ../tests/common/systemtime.cpp ../tests/unittests/unittests.cpp blockingconcurrentqueue.o concurrentqueue.o -o bin/unittests -lrt
 
       - name: Run unit tests
         working-directory: build
