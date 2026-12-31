@@ -2204,7 +2204,8 @@ private:
 				}
 				MOODYCAMEL_CONSTEXPR_IF (MOODYCAMEL_NOEXCEPT_CTOR(T, decltype(*itemFirst), new (static_cast<T*>(nullptr)) T(details::deref_noexcept(itemFirst)))) {
 					while (currentTailIndex != stopIndex) {
-						new ((*this->tailBlock)[currentTailIndex++]) T(*itemFirst++);
+						new ((*this->tailBlock)[currentTailIndex++]) T(*itemFirst);
+						++itemFirst;
 					}
 				}
 				else {
@@ -2743,7 +2744,8 @@ private:
 				}
 				MOODYCAMEL_CONSTEXPR_IF (MOODYCAMEL_NOEXCEPT_CTOR(T, decltype(*itemFirst), new (static_cast<T*>(nullptr)) T(details::deref_noexcept(itemFirst)))) {
 					while (currentTailIndex != stopIndex) {
-						new ((*this->tailBlock)[currentTailIndex++]) T(*itemFirst++);
+						new ((*this->tailBlock)[currentTailIndex++]) T(*itemFirst);
+						++itemFirst;
 					}
 				}
 				else {

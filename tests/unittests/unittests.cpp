@@ -655,6 +655,29 @@ public:
 		int arr123[] = { 1, 2, 3 };
 		int arr1234[] = { 1, 2, 3, 4 };
 		int arr123456[] = { 1, 2, 3, 4, 5, 6 };
+
+		{
+			// A C++20 input iterator can return void from postfix increment.
+			struct InputIterator {
+				int const* ptr;
+				int const& operator*() const { return *ptr; }
+				InputIterator& operator++() { ++ptr; return *this; }
+				void operator++(int) { ++ptr; }
+			};
+
+			ConcurrentQueue<int, Traits2> q;
+			ProducerToken tok(q);
+			ASSERT_OR_FAIL(q.enqueue_bulk(InputIterator{ arr123 }, 3));
+			int item;
+			for (int i = 0; i != 3; ++i) {
+				ASSERT_OR_FAIL(q.try_dequeue(item) && item == arr123[i]);
+			}
+			ASSERT_OR_FAIL(q.enqueue_bulk(tok, InputIterator{ arr123 }, 3));
+			for (int i = 0; i != 3; ++i) {
+				ASSERT_OR_FAIL(q.try_dequeue(item) && item == arr123[i]);
+			}
+			ASSERT_OR_FAIL(!q.try_dequeue(item));
+		}
 		
 		Traits2::reset();
 		{
