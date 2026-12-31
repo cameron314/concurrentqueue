@@ -354,6 +354,53 @@ public:
 };
 ```
 
+## Records with a runtime byte size
+
+Suppose each record has the same width, but you only know that width at
+run time. Enqueuing a record as a bulk range of bytes makes each byte a
+separate queue element. To hand off a whole record in one dequeue, keep
+the records in a contiguous buffer and queue their indices.
+
+Set up the buffer and queues before starting any threads. Here `width`
+is the number of bytes per record and `count` is the number of slots.
+Both are of type `std::size_t`.
+
+```C++
+std::vector<unsigned char> data;
+if (count == 0 || width == 0 || width > data.max_size() / count) {
+	throw std::length_error("Invalid record dimensions");
+}
+data.resize(count * width);
+ConcurrentQueue<std::size_t> available, ready;
+for (std::size_t i = 0; i != count; ++i) {
+	if (!available.enqueue(i)) std::terminate();
+}
+
+auto tryProduce = [&, width]() -> bool {
+	std::size_t i;
+	if (!available.try_dequeue(i)) return false;
+	fillRecord(data.data() + i * width, width);
+	if (!ready.enqueue(i)) std::terminate();
+	return true;
+};
+
+auto tryConsume = [&, width]() -> bool {
+	std::size_t i;
+	if (!ready.try_dequeue(i)) return false;
+	useRecord(data.data() + i * width, width);
+	if (!available.enqueue(i)) std::terminate();
+	return true;
+};
+```
+
+Each successful dequeue gives the caller exclusive use of that slot
+until it enqueues the index on the other queue. `fillRecord` and
+`useRecord` must be safe to call concurrently on different slots and must
+neither throw nor retain the pointer. Keep the buffer fixed and the
+queues alive until all threads have finished. A failed dequeue can be
+retried later. This example terminates on enqueue failure to avoid
+losing a slot.
+
 ## Threadpool task queue
 ```C++
 BlockingConcurrentQueue<Task> q;
