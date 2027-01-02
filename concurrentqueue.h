@@ -2466,9 +2466,7 @@ private:
 			
 #ifdef MOODYCAMEL_CPP11_THREAD_LOCAL_SUPPORTED
 			// Unregister ourselves for thread termination notification
-			if (!this->inactive.load(std::memory_order_relaxed)) {
-				details::ThreadExitNotifier::unsubscribe(&threadExitListener);
-			}
+			details::ThreadExitNotifier::unsubscribe(&threadExitListener);
 #endif
 			
 			// Destroy all remaining elements!
