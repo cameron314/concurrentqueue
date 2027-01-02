@@ -14,6 +14,9 @@
 #include <cstddef>
 #include <string>
 #include <iterator>
+#include <chrono>
+#include <memory>
+#include <thread>
 
 struct MakeSureCustomNewCanPeacefullyCoexist;
 void* operator new(size_t size, MakeSureCustomNewCanPeacefullyCoexist* x);
@@ -362,6 +365,7 @@ public:
 		REGISTER_TEST(subqueue_size_limit);
 		REGISTER_TEST(exceptions);
 		REGISTER_TEST(implicit_producer_churn);
+		REGISTER_TEST(implicit_producer_thread_exit);
 		REGISTER_TEST(test_threaded);
 		REGISTER_TEST(test_threaded_bulk);
 		REGISTER_TEST(full_api<ConcurrentQueueDefaultTraits>);
@@ -3117,6 +3121,110 @@ public:
 		return true;
 	}
 	
+	bool implicit_producer_thread_exit()
+	{
+#ifdef MOODYCAMEL_CPP11_THREAD_LOCAL_SUPPORTED
+		struct ExitState
+		{
+			std::atomic<bool> inTraversal{false};
+			std::atomic<bool> producerCallbackRan{false};
+			std::atomic<bool> explicitItemDestroyed{false};
+			std::atomic<bool> implicitItemDestroyed{false};
+			std::atomic<bool> destroyedDuringTraversal{false};
+		} state;
+
+		struct Probe
+		{
+			explicit Probe(std::atomic<bool>* flag, ExitState* traversal = nullptr)
+				: destroyedFlag(flag), traversal(traversal) { }
+
+			Probe(Probe&& other) MOODYCAMEL_NOEXCEPT
+				: destroyedFlag(other.destroyedFlag), traversal(other.traversal)
+			{
+				other.destroyedFlag = nullptr;
+			}
+
+			~Probe()
+			{
+				if (destroyedFlag == nullptr) {
+					return;
+				}
+				if (traversal != nullptr && traversal->inTraversal.load(std::memory_order_relaxed)) {
+					traversal->destroyedDuringTraversal.store(true, std::memory_order_relaxed);
+				}
+				destroyedFlag->store(true, std::memory_order_relaxed);
+			}
+
+			std::atomic<bool>* destroyedFlag;
+			ExitState* traversal;
+		};
+
+		typedef ConcurrentQueue<Probe, MallocTrackingTraits> Queue;
+		typedef std::chrono::steady_clock Clock;
+		std::unique_ptr<Queue> q(new Queue);
+		std::atomic<bool> enqueued(false);
+
+		details::ThreadExitListener beforeProducer;
+		beforeProducer.callback = [](void* data) {
+			static_cast<ExitState*>(data)->inTraversal.store(true, std::memory_order_relaxed);
+		};
+		beforeProducer.userData = &state;
+
+		details::ThreadExitListener afterProducer;
+		afterProducer.callback = [](void* data) {
+			auto& state = *static_cast<ExitState*>(data);
+			state.producerCallbackRan.store(true, std::memory_order_relaxed);
+
+			// Once queue destruction starts, keep the notifier mutex locked a little longer.
+			auto deadline = Clock::now() + std::chrono::seconds(5);
+			bool destroying = false;
+			while (Clock::now() < deadline && !state.destroyedDuringTraversal.load(std::memory_order_relaxed)) {
+				if (!destroying && state.explicitItemDestroyed.load(std::memory_order_relaxed)) {
+					destroying = true;
+					deadline = Clock::now() + std::chrono::milliseconds(20);
+				}
+				std::this_thread::yield();
+			}
+			state.inTraversal.store(false, std::memory_order_relaxed);
+		};
+		afterProducer.userData = &state;
+
+		SimpleThread t([&]() {
+			// Listeners run in reverse order, with the producer's callback between ours.
+			details::ThreadExitNotifier::subscribe(&afterProducer);
+			enqueued.store(q->enqueue(Probe(&state.implicitItemDestroyed, &state)), std::memory_order_release);
+			details::ThreadExitNotifier::subscribe(&beforeProducer);
+		});
+
+		auto waitFor = [](std::atomic<bool> const& flag, std::memory_order order) -> bool {
+			auto deadline = Clock::now() + std::chrono::seconds(5);
+			while (!flag.load(order)) {
+				if (Clock::now() >= deadline) {
+					return false;
+				}
+				std::this_thread::yield();
+			}
+			return true;
+		};
+
+		// Producers are destroyed newest first. Only the implicit item must wait for unsubscribe.
+		if (waitFor(enqueued, std::memory_order_acquire)) {
+			ProducerToken explicitToken(*q);
+			if (explicitToken.valid() && q->enqueue(explicitToken, Probe(&state.explicitItemDestroyed)) &&
+					waitFor(state.producerCallbackRan, std::memory_order_relaxed)) {
+				q.reset();
+			}
+		}
+		t.join();
+		ASSERT_OR_FAIL(enqueued.load(std::memory_order_relaxed));
+		ASSERT_OR_FAIL(!q);
+		ASSERT_OR_FAIL(state.explicitItemDestroyed.load(std::memory_order_relaxed));
+		ASSERT_OR_FAIL(state.implicitItemDestroyed.load(std::memory_order_relaxed));
+		ASSERT_OR_FAIL(!state.destroyedDuringTraversal.load(std::memory_order_relaxed));
+#endif
+		return true;
+	}
+
 	bool test_threaded()
 	{
 		typedef TestTraits<4> Traits;
